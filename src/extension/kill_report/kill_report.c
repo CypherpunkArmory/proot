@@ -18,9 +18,15 @@
  * Two things make a record trustworthy:
  *
  *   - A SIGKILL raised *inside* the guest looks identical from the outside, and guests kill
- *     their own processes all the time.  PRoot sees the kill(2), tkill(2) and tgkill(2) that
- *     tracees make, so a SIGKILL with no matching syscall is one the guest did not ask for.
- *     Only the tracer can draw that distinction.
+ *     their own processes all the time.  PRoot sees the kill(2), tkill(2), tgkill(2) and
+ *     rt_[tg]sigqueueinfo(2) that tracees make, so a SIGKILL with no matching syscall is one
+ *     the guest did not ask for.  Only the tracer can draw that distinction.  A match is made
+ *     by process, not thread (a SIGKILL to any thread ends them all, and each thread's death
+ *     arrives separately, so a process's death is recorded once, by its first thread), and a
+ *     kill(2) of a process group, or of everything, matches every process in it.  A process
+ *     that asked, with prctl(PR_SET_PDEATHSIG), to be killed when its parent ends (as
+ *     bwrap --die-with-parent does) is recorded as killed by its "parent": the guest's own
+ *     doing too.  Were its parent killed from outside, that death is the external one.
  *
  *   - PRoot is itself a candidate for the same treatment, and is among the oldest processes in
  *     the session, which is the order the killer works in.  Every record is therefore flushed
@@ -29,12 +35,15 @@
  *     survive to say so.
  */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,6 +53,16 @@
 #include "syscall/seccomp.h"
 #include "syscall/sysnum.h"
 #include "tracee/reg.h"
+#include "tracee/tracee.h"
+
+/* What this extension knows of each tracee.  */
+typedef struct {
+	/* The process it is part of: 0 for its own, or for a thread, its first thread's pid.  */
+	pid_t tgid;
+
+	/* It asked, with prctl(PR_SET_PDEATHSIG, SIGKILL), to be killed when its parent ends.  */
+	bool dies_with_parent;
+} Config;
 
 /*
  * Process-wide rather than per-extension state.
@@ -54,8 +73,9 @@
  */
 static int report_fd = -1;
 
-/* Kills the guest asked for, waiting to be matched against the deaths they cause. */
-#define MAX_PENDING_KILLS 64
+/* Kills the guest asked for, waiting to be matched against the deaths they cause.  A kill of a
+ * process group takes one for each process in it.  */
+#define MAX_PENDING_KILLS 256
 
 typedef struct {
 	pid_t target;
@@ -164,34 +184,126 @@ static bool guest_asked_for(pid_t pid, int signal)
 }
 
 /**
- * Notes a kill(2), tkill(2) or tgkill(2) as the tracee makes it.
+ * The process @pid is part of: @pid itself, or for a thread, its process's first thread.
+ */
+static pid_t process_of(pid_t pid)
+{
+	char path[64];
+	char line[128];
+	FILE *status;
+	int tgid = (int) pid;
+
+	(void) snprintf(path, sizeof(path), "/proc/%d/status", (int) pid);
+	status = fopen(path, "re");
+	if (status == NULL)
+		return pid;
+
+	while (fgets(line, sizeof(line), status) != NULL) {
+		if (sscanf(line, "Tgid: %d", &tgid) == 1)
+			break;
+	}
+	(void) fclose(status);
+
+	return (pid_t) tgid;
+}
+
+/**
+ * Remembers a kill of every tracee in the process group @pgid, or of every tracee when @pgid
+ * is 0 (kill(-1, ...)).  They are listed now, while they are alive to say which group they are
+ * in; by the time their deaths arrive they can't.  /proc lists processes, not threads.
+ */
+static void remember_group_kill(const Tracee *tracee, pid_t pgid, int signal)
+{
+	struct dirent *entry;
+	DIR *proc;
+	pid_t pid;
+
+	proc = opendir("/proc");
+	if (proc == NULL)
+		return;
+
+	while ((entry = readdir(proc)) != NULL) {
+		pid = (pid_t) atoi(entry->d_name);
+		if (pid <= 0 || get_tracee(tracee, pid, false) == NULL)
+			continue;
+		if (pgid != 0 && getpgid(pid) != pgid)
+			continue;
+		remember_guest_kill(pid, signal);
+	}
+	(void) closedir(proc);
+}
+
+/**
+ * The config of the first thread of @tracee's process, which records the process's death.
+ */
+static Config *process_config(Tracee *tracee, Config *config)
+{
+	Extension *extension;
+	Tracee *first;
+
+	if (config->tgid == 0 || config->tgid == tracee->pid)
+		return config;
+
+	first = get_tracee(tracee, config->tgid, false);
+	if (first == NULL)
+		return config;
+
+	extension = get_extension(first, kill_report_callback);
+	return extension != NULL && extension->config != NULL ? extension->config : config;
+}
+
+/**
+ * Notes a kill(2), tkill(2), tgkill(2), rt_sigqueueinfo(2) or rt_tgsigqueueinfo(2) as the
+ * tracee makes it, and a prctl(PR_SET_PDEATHSIG).
  *
  * The signal has not been delivered yet, so this only records the intent; whether anything
  * died of it is settled later, when the death arrives.
  */
-static void handle_kill_syscall(Tracee *tracee)
+static void handle_kill_syscall(Tracee *tracee, Config *config)
 {
-	word_t target;
-	word_t signal;
+	word_t sysnum = get_sysnum(tracee, ORIGINAL);
+	pid_t target;
+	int signal;
 
-	switch (get_sysnum(tracee, ORIGINAL)) {
+	switch (sysnum) {
 	case PR_kill:
 	case PR_tkill:
-		target = peek_reg(tracee, CURRENT, SYSARG_1);
-		signal = peek_reg(tracee, CURRENT, SYSARG_2);
+	case PR_rt_sigqueueinfo:
+		target = (pid_t) peek_reg(tracee, CURRENT, SYSARG_1);
+		signal = (int) peek_reg(tracee, CURRENT, SYSARG_2);
 		break;
 
 	case PR_tgkill:
-		/* tgkill(tgid, tid, sig): the thread is what dies.  */
-		target = peek_reg(tracee, CURRENT, SYSARG_2);
-		signal = peek_reg(tracee, CURRENT, SYSARG_3);
+	case PR_rt_tgsigqueueinfo:
+		/* (tgid, tid, sig): the thread is what was named.  */
+		target = (pid_t) peek_reg(tracee, CURRENT, SYSARG_2);
+		signal = (int) peek_reg(tracee, CURRENT, SYSARG_3);
 		break;
+
+	case PR_prctl:
+		if (peek_reg(tracee, CURRENT, SYSARG_1) == PR_SET_PDEATHSIG)
+			process_config(tracee, config)->dies_with_parent =
+				(peek_reg(tracee, CURRENT, SYSARG_2) == SIGKILL);
+		return;
 
 	default:
 		return;
 	}
 
-	remember_guest_kill((pid_t) target, (int) signal);
+	/* Only SIGKILL's deaths are recorded (see handle_death), and a group SIGTERM or SIGHUP
+	 * from the shell is common enough that listing the group's processes for it would be
+	 * work for nothing.  */
+	if (signal != SIGKILL)
+		return;
+
+	if (sysnum != PR_kill || target > 0)
+		remember_guest_kill(process_of(target), signal);
+	else if (target == 0)
+		remember_group_kill(tracee, getpgid(tracee->pid), signal);
+	else if (target == -1)
+		remember_group_kill(tracee, 0, signal);
+	else
+		remember_group_kill(tracee, -target, signal);
 }
 
 /**
@@ -201,7 +313,7 @@ static void handle_kill_syscall(Tracee *tracee)
  * SIGHUP had the chance to refuse, so something in the guest was talking to it; SIGKILL is the
  * one that arrives without discussion.
  */
-static void handle_death(Tracee *tracee, int wait_status)
+static void handle_death(Tracee *tracee, const Config *config, int wait_status)
 {
 	const char *origin;
 	char line[160];
@@ -215,7 +327,16 @@ static void handle_death(Tracee *tracee, int wait_status)
 	if (signal != SIGKILL)
 		return;
 
-	origin = guest_asked_for(tracee->pid, signal) ? "guest" : "external";
+	/* A thread's process dies with it; that death is recorded once, by the first thread.  */
+	if (config->tgid != 0 && config->tgid != tracee->pid)
+		return;
+
+	if (guest_asked_for(tracee->pid, signal))
+		origin = "guest";
+	else if (config->dies_with_parent)
+		origin = "parent";
+	else
+		origin = "external";
 
 	length = snprintf(line, sizeof(line),
 			"kill vpid=%llu pid=%d signal=%d origin=%s unix=%lld\n",
@@ -229,31 +350,60 @@ static void handle_death(Tracee *tracee, int wait_status)
  * Handler for this @extension.  See ExtensionEvent for the meaning of @data1 and @data2.
  */
 int kill_report_callback(Extension *extension, ExtensionEvent event,
-			intptr_t data1, intptr_t data2 UNUSED)
+			intptr_t data1, intptr_t data2)
 {
 	switch (event) {
 	case INITIALIZATION: {
 		static FilteredSysnum filtered_sysnums[] = {
-			{ PR_kill,   0 },
-			{ PR_tkill,  0 },
-			{ PR_tgkill, 0 },
+			{ PR_kill,              0 },
+			{ PR_tkill,             0 },
+			{ PR_tgkill,            0 },
+			{ PR_rt_sigqueueinfo,   0 },
+			{ PR_rt_tgsigqueueinfo, 0 },
+			{ PR_prctl,             0 },
 			FILTERED_SYSNUM_END,
 		};
 		extension->filtered_sysnums = filtered_sysnums;
+		extension->config = talloc_zero(extension, Config);
+		if (extension->config == NULL)
+			return -1;
 		return open_report(TRACEE(extension), (const char *) data1);
 	}
 
 	/* Every tracee needs it: the deaths worth recording are of processes deep in the
-	 * session, not of the one PRoot started with.  */
+	 * session, not of the one PRoot started with.  Each with its own config.  */
 	case INHERIT_PARENT:
+		return 1;
+
+	case INHERIT_CHILD: {
+		const Config *parent = ((Extension *) data1)->config;
+		Tracee *creator = TRACEE((Extension *) data1);
+		Config *config;
+
+		config = talloc_zero(extension, Config);
+		if (config == NULL)
+			return -1;
+		extension->config = config;
+
+		/* The same tracee, reconfigured: nothing about it has changed.  */
+		if ((word_t) data2 == CLONE_RECONF) {
+			*config = *parent;
+			return 0;
+		}
+
+		/* A new process starts afresh: the kernel clears PR_SET_PDEATHSIG for every new
+		 * task.  A thread is part of its creator's process.  */
+		if (((word_t) data2 & CLONE_THREAD) != 0)
+			config->tgid = parent->tgid != 0 ? parent->tgid : creator->pid;
 		return 0;
+	}
 
 	case SYSCALL_ENTER_END:
-		handle_kill_syscall(TRACEE(extension));
+		handle_kill_syscall(TRACEE(extension), extension->config);
 		return 0;
 
 	case NEW_STATUS:
-		handle_death(TRACEE(extension), (int) data1);
+		handle_death(TRACEE(extension), extension->config, (int) data1);
 		return 0;
 
 	default:
